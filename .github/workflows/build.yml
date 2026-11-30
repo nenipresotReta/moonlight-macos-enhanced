@@ -13,12 +13,6 @@ jobs:
   build_arch:
     name: Build ${{ matrix.variant }}
     runs-on: ${{ matrix.runner }}
-    env:
-      # The EdDSA public key is safe to publish. Keep a repository fallback so
-      # a missing optional secret cannot silently disable Sparkle in release
-      # artifacts. The private signing key remains outside Git.
-      SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY || '0oUtFGXxgldrfua5x34b0mT6RvUQ6eI+xCJiddymRX4=' }}
-      SPARKLE_FEED_URL: https://github.com/skyhua0224/moonlight-macos-enhanced/releases/latest/download/appcast.xml
 
     strategy:
       fail-fast: false
@@ -102,8 +96,6 @@ jobs:
           MARKETING_VERSION="$RELEASE_MARKETING_VERSION" \
           UPDATE_DISPLAY_VERSION="$RELEASE_DISPLAY_VERSION" \
           UPDATE_CHANNEL="$UPDATE_CHANNEL" \
-          SPARKLE_ED_PUBLIC_KEY="$SPARKLE_ED_PUBLIC_KEY" \
-          SPARKLE_FEED_URL="$SPARKLE_FEED_URL" \
           build
 
     - name: Verify ${{ matrix.variant }} binary slices
