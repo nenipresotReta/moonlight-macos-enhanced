@@ -110,6 +110,9 @@ static const void *MoonlightOriginalToolbarToolTipKey = &MoonlightOriginalToolba
 }
 
 - (void)installUpdateMenuItem {
+    if (![SparkleUpdateManager isUpdateCheckingConfigured]) {
+        return;
+    }
     NSMenu *appMenu = NSApp.mainMenu.itemArray.firstObject.submenu;
     if (appMenu == nil || [appMenu indexOfItemWithTarget:self andAction:@selector(checkForUpdates:)] >= 0) {
         return;

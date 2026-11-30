@@ -4,6 +4,16 @@ import Combine
 
 /// Mirrors only this product's signed release archives, never arbitrary URLs.
 enum UpdateSourcePolicy {
+  // Both checkers require explicit signed-feed configuration in the app bundle.
+  static let isConfigured: Bool = {
+    guard let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
+      URL(string: feed)?.scheme == "https",
+      let publicKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
+      let keyData = Data(base64Encoded: publicKey), keyData.count == 32
+    else { return false }
+    return true
+  }()
+
   // The signed appcast ships as an asset of each release; CNB mirrors GitHub
   // releases, so the same "latest release" path works on both. The feed
   // branch remains last for builds that predate the release-asset feeds.
@@ -88,6 +98,9 @@ final class SparkleUpdateManager: NSObject, ObservableObject, SPUUpdaterDelegate
   @objc(checkForUpdatesFromMenu)
   static func checkForUpdatesFromMenu() { shared.checkForUpdates() }
 
+  @objc(isUpdateCheckingConfigured)
+  static var isUpdateCheckingConfigured: Bool { shared.isConfigured }
+
   @objc(canCheckForUpdates)
   static var canCheckForUpdates: Bool { shared.isConfigured && shared.canCheckUpdates }
 
@@ -110,9 +123,7 @@ final class SparkleUpdateManager: NSObject, ObservableObject, SPUUpdaterDelegate
 
   private override init() {
     super.init()
-    guard let publicKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
-      let keyData = Data(base64Encoded: publicKey), keyData.count == 32
-    else { return }
+    guard UpdateSourcePolicy.isConfigured else { return }
 
     let driver = MirroredUpdateUserDriver(hostBundle: .main, delegate: nil)
     driver.recoverError = { [weak self] error in self?.prepareRetry(for: error) ?? false }
@@ -152,6 +163,7 @@ final class SparkleUpdateManager: NSObject, ObservableObject, SPUUpdaterDelegate
   }
 
   func checkForUpdates() {
+    guard UpdateSourcePolicy.isConfigured else { return }
     ReleaseUpdateChecker.shared.check()
     guard let updater, updater.canCheckForUpdates else { return }
     resetCycle()

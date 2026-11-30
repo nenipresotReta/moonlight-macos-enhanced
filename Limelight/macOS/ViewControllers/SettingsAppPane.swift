@@ -155,38 +155,6 @@ struct AboutSettingsPage: View {
   }
 }
 
-struct UpdatesSettingsPage: View {
-  // settings-search: ignore (not shown in the settings window; AboutUpdatesSettingsPage replaced it)
-  @ObservedObject private var languageManager = LanguageManager.shared
-
-  var body: some View {
-    SettingsContent {
-      SettingsPageHero(
-        title: "Updates",
-        subtitle: "Updates settings subtitle",
-        symbol: "arrow.down.circle.fill",
-        tint: .blue
-      )
-
-      FormSection(title: "Updates") {
-        SettingsRow(title: "Current Version") {
-          Text(appVersion)
-            .foregroundStyle(.secondary)
-        }
-        HStack {
-          Spacer()
-          Button(languageManager.localize("Check for Updates")) {
-            NSWorkspace.shared.open(URL(string: "https://github.com/skyhua0224/moonlight-macos-enhanced/releases")!)
-          }
-          .controllerButtonStyle(.borderedProminent)
-          .controlSize(.small)
-        }
-        .frame(minHeight: 40)
-      }
-    }
-  }
-}
-
 private var appVersion: String {
   Bundle.main.object(forInfoDictionaryKey: "UpdateDisplayVersion") as? String
     ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.9"
@@ -267,7 +235,7 @@ final class ReleaseUpdateChecker: ObservableObject {
   ]
 
   func check() {
-    guard state != .checking else { return }
+    guard UpdateSourcePolicy.isConfigured, state != .checking else { return }
     state = .checking
     errorMessage = ""
     Task {
@@ -359,39 +327,41 @@ struct AboutUpdatesSettingsPage: View {
   @ObservedObject private var sparkle = SparkleUpdateManager.shared
   @ObservedObject private var checker = ReleaseUpdateChecker.shared
 
-  private var appVersion: String {
-    Bundle.main.object(forInfoDictionaryKey: "UpdateDisplayVersion") as? String
-      ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.9"
-  }
-
   var body: some View {
     SettingsSearchScrollView {
       VStack(alignment: .leading, spacing: 20) {
         AboutHeroCard(version: appVersion)
-        AboutUpdateCard(
-          checker: checker,
-          sparkle: sparkle,
-          automaticCheck: Binding(
-            get: { sparkle.automaticChecksEnabled },
-            set: { sparkle.automaticallyChecksForUpdates = $0 }
-          ),
-          statusText: statusText,
-          statusColor: statusColor,
-          preferredDownloadURL: preferredDownloadURL,
-          installUpdate: {
-            sparkle.checkForUpdates()
+        if UpdateSourcePolicy.isConfigured {
+          AboutUpdateCard(
+            checker: checker,
+            sparkle: sparkle,
+            automaticCheck: Binding(
+              get: { sparkle.automaticChecksEnabled },
+              set: { sparkle.automaticallyChecksForUpdates = $0 }
+            ),
+            statusText: statusText,
+            statusColor: statusColor,
+            preferredDownloadURL: preferredDownloadURL,
+            installUpdate: {
+              sparkle.checkForUpdates()
+            }
+          )
+          .onAppear {
+            if checker.state == .idle {
+              checker.check()
+            }
           }
-        )
+        } else {
+          Text(languageManager.localize("Update checks are disabled in this build."))
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
       }
       .frame(maxWidth: 760, alignment: .leading)
       .padding(.horizontal, 28)
       .padding(.vertical, 24)
       .frame(maxWidth: .infinity, alignment: .center)
-    }
-    .onAppear {
-      if checker.state == .idle {
-        checker.check()
-      }
     }
   }
 

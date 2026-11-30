@@ -47,12 +47,8 @@
 	<string>$(UPDATE_CHANNEL)</string>
 	<key>UpdateDisplayVersion</key>
 	<string>$(UPDATE_DISPLAY_VERSION)</string>
-	<key>SUFeedURL</key>
-	<string>$(SPARKLE_FEED_URL)</string>
-	<key>SUPublicEDKey</key>
-	<string>$(SPARKLE_ED_PUBLIC_KEY)</string>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>
+	<false/>
 	<key>NSMainStoryboardFile</key>
 	<string>Main</string>
 	<key>NSPrincipalClass</key>

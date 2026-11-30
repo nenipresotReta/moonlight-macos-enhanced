@@ -131,7 +131,10 @@ struct SettingsSearchEntry: Identifiable, Hashable {
 /// before compiling), so a new row is searchable without touching this file.
 /// Only extra search words for existing rows are written by hand below.
 enum SettingsSearchIndex {
-  static let entries: [SettingsSearchEntry] = SettingsSearchIndex.generatedEntries.map { (entry: SettingsSearchEntry) -> SettingsSearchEntry in
+  static let entries: [SettingsSearchEntry] = SettingsSearchIndex.generatedEntries.filter { entry in
+    UpdateSourcePolicy.isConfigured || entry.pane != .about ||
+      !["Check Automatically", "Check for Updates"].contains(entry.titleKey)
+  }.map { (entry: SettingsSearchEntry) -> SettingsSearchEntry in
     guard let extra = SettingsSearchIndex.supplementalKeywords[entry.titleKey] else { return entry }
     return SettingsSearchEntry(
       id: entry.id,
