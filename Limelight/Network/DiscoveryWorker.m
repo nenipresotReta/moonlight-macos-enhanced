@@ -50,7 +50,11 @@ static dispatch_once_t gUnpairedObservationOnceToken;
 
 - (void)main {
     while (!self.cancelled) {
-        [self discoverHost];
+        // This operation can run for the lifetime of the app. Drain temporary
+        // objects after each poll instead of retaining them until cancellation.
+        @autoreleasepool {
+            [self discoverHost];
+        }
         if (!self.cancelled) {
             // Keep cancellation responsive even between discovery cycles.
             for (float waited = 0; waited < POLL_RATE && !self.cancelled; waited += 0.1f)
