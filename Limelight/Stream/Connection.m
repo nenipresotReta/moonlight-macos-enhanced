@@ -455,7 +455,9 @@ typedef NS_ENUM(NSInteger, MLAudioRendererBackend) {
     }
 }
 
-static NSMutableDictionary<NSValue*, Connection*>* gConnectionMap;
+// Keyed by the context's address. Lookups run for every video frame and audio
+// packet, so the key must not be an object allocated per lookup.
+static NSMapTable* gConnectionMap;
 static dispatch_queue_t gConnectionMapQueue;
 static void *gConnectionMapQueueKey = &gConnectionMapQueueKey;
 static os_unfair_lock gConnectionMapLock = OS_UNFAIR_LOCK_INIT;
@@ -475,7 +477,9 @@ static void *gClipboardQueueKey = &gClipboardQueueKey;
 static void EnsureConnectionMap(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        gConnectionMap = [NSMutableDictionary dictionary];
+        gConnectionMap = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality
+                                                   valueOptions:NSPointerFunctionsStrongMemory
+                                                       capacity:0];
         gConnectionMapQueue = dispatch_queue_create("moonlight.connection.map", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(gConnectionMapQueue, gConnectionMapQueueKey, gConnectionMapQueueKey, NULL);
     });
@@ -486,9 +490,8 @@ static void RegisterConnection(PML_CONNECTION_CONTEXT ctx, Connection* connectio
         return;
     }
     EnsureConnectionMap();
-    NSValue *key = [NSValue valueWithPointer:ctx];
     os_unfair_lock_lock(&gConnectionMapLock);
-    gConnectionMap[key] = connection;
+    NSMapInsert(gConnectionMap, ctx, (__bridge void *)connection);
     os_unfair_lock_unlock(&gConnectionMapLock);
 }
 
@@ -497,9 +500,8 @@ static void UnregisterConnection(PML_CONNECTION_CONTEXT ctx) {
         return;
     }
     EnsureConnectionMap();
-    NSValue *key = [NSValue valueWithPointer:ctx];
     os_unfair_lock_lock(&gConnectionMapLock);
-    [gConnectionMap removeObjectForKey:key];
+    NSMapRemove(gConnectionMap, ctx);
     os_unfair_lock_unlock(&gConnectionMapLock);
 }
 
@@ -508,10 +510,8 @@ static Connection* ConnectionForContext(PML_CONNECTION_CONTEXT ctx) {
         return nil;
     }
     EnsureConnectionMap();
-    NSValue *key = [NSValue valueWithPointer:ctx];
-    __block Connection *conn = nil;
     os_unfair_lock_lock(&gConnectionMapLock);
-    conn = gConnectionMap[key];
+    Connection *conn = (__bridge Connection *)NSMapGet(gConnectionMap, ctx);
     os_unfair_lock_unlock(&gConnectionMapLock);
     return conn;
 }
@@ -968,15 +968,20 @@ void DrStop(void)
     }
 }
 
+// moonlight-common-c calls the per-frame, per-packet and per-event callbacks below
+// on pthreads it creates itself. Nothing drains an autorelease pool on those
+// threads until they exit at the end of the stream, so each callback drains its own.
 int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
 {
-    // Use the optimized renderer path which includes buffer pooling
-    Connection *conn = CurrentConnection();
-    VideoDecoderRenderer *renderer = ConnectionGetRendererSnapshot(conn);
-    if (conn == nil || renderer == nil) {
-        return DR_OK;
+    @autoreleasepool {
+        // Use the optimized renderer path which includes buffer pooling
+        Connection *conn = CurrentConnection();
+        VideoDecoderRenderer *renderer = ConnectionGetRendererSnapshot(conn);
+        if (conn == nil || renderer == nil) {
+            return DR_OK;
+        }
+        return [renderer submitDecodeUnit:decodeUnit];
     }
-    return [renderer submitDecodeUnit:decodeUnit];
 }
 
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION originalOpusConfig, void* context, int flags)
@@ -1775,7 +1780,7 @@ static void MLCompressedHandleSample(Connection *conn, const char *sampleData, i
     MLAudioRxReportStats(conn, nowMs, NO);
 }
 
-void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+static void MLAudioDecodeAndPlaySample(char* sampleData, int sampleLength)
 {
     Connection *conn = CurrentConnection();
     if (conn == nil) {
@@ -1914,6 +1919,14 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
                 conn->_audioSamplesPerFrame,
                 (unsigned long long)conn->_audioDecodeFailureCount);
         }
+    }
+}
+
+void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+{
+    // Runs on moonlight-common-c's audio thread; see DrSubmitDecodeUnit.
+    @autoreleasepool {
+        MLAudioDecodeAndPlaySample(sampleData, sampleLength);
     }
 }
 
@@ -4161,14 +4174,16 @@ void ClConnectionStarted(void)
 
 void ClSetHdrMode(bool enabled, void *hdrMetadata)
 {
-    // The metadata also arrives with the callback, but it is read from the
-    // control context so every update goes through the same accessor.
-    (void)hdrMetadata;
-    Connection *connection = CurrentConnection();
-    if (connection == nil) return;
-    SS_HDR_METADATA metadata = {0};
-    BOOL hasMetadata = enabled && LiGetHdrMetadataCtx(&connection->_connectionContext.controlContext, &metadata);
-    [ConnectionGetRendererSnapshot(connection) updateHostHDRMode:enabled metadata:hasMetadata ? &metadata : NULL];
+    @autoreleasepool {
+        // The metadata also arrives with the callback, but it is read from the
+        // control context so every update goes through the same accessor.
+        (void)hdrMetadata;
+        Connection *connection = CurrentConnection();
+        if (connection == nil) return;
+        SS_HDR_METADATA metadata = {0};
+        BOOL hasMetadata = enabled && LiGetHdrMetadataCtx(&connection->_connectionContext.controlContext, &metadata);
+        [ConnectionGetRendererSnapshot(connection) updateHostHDRMode:enabled metadata:hasMetadata ? &metadata : NULL];
+    }
 }
 
 void ClConnectionTerminated(int errorCode)
@@ -4197,190 +4212,216 @@ void ClConnectionTerminated(int errorCode)
 
 void ClLogMessage(const char* format, ...)
 {
-    static uint64_t lastDropLogTime = 0;
-    static int accumulatedDropCount = 0;
+    @autoreleasepool {
+        static uint64_t lastDropLogTime = 0;
+        static int accumulatedDropCount = 0;
     
-    // Simple heuristic to detect dropped frame logs from common-c
-    bool isDropLog = (strstr(format, "Network dropped") != NULL);
-    bool isHighFrequencyDiagnostic = (strstr(format, "[inputdiag]") != NULL);
+        // Simple heuristic to detect dropped frame logs from common-c
+        bool isDropLog = (strstr(format, "Network dropped") != NULL);
+        bool isHighFrequencyDiagnostic = (strstr(format, "[inputdiag]") != NULL);
 
-    if (isDropLog) {
-        accumulatedDropCount++;
-        uint64_t now = LiGetMillis();
-        if (now - lastDropLogTime < 1000) {
-            return; // Suppress this log
+        if (isDropLog) {
+            accumulatedDropCount++;
+            uint64_t now = LiGetMillis();
+            if (now - lastDropLogTime < 1000) {
+                return; // Suppress this log
+            }
+            lastDropLogTime = now;
         }
-        lastDropLogTime = now;
-    }
 
-    LogLevel derivedLevel = isDropLog ? LOG_W : (isHighFrequencyDiagnostic ? LOG_D : LOG_I);
+        LogLevel derivedLevel = isDropLog ? LOG_W : (isHighFrequencyDiagnostic ? LOG_D : LOG_I);
 
-    // The logger decides what is kept (level, input diagnostics) and writes the file, stderr and
-    // in-app copies on its own queue; this callback only formats the text. Skip even that when the
-    // line would be dropped.
-    bool wanted = (!isHighFrequencyDiagnostic || LoggerIsInputDiagnosticsEnabled()) && LoggerWouldLog(derivedLevel);
-    if (wanted) {
-        va_list va;
-        va_start(va, format);
+        // The logger decides what is kept (level, input diagnostics) and writes the file, stderr and
+        // in-app copies on its own queue; this callback only formats the text. Skip even that when the
+        // line would be dropped.
+        bool wanted = (!isHighFrequencyDiagnostic || LoggerIsInputDiagnosticsEnabled()) && LoggerWouldLog(derivedLevel);
+        if (wanted) {
+            va_list va;
+            va_start(va, format);
 
-        va_list formatArgs;
-        va_copy(formatArgs, va);
-        char stackBuffer[2048];
-        int requiredLength = vsnprintf(stackBuffer, sizeof(stackBuffer), format, formatArgs);
-        va_end(formatArgs);
+            va_list formatArgs;
+            va_copy(formatArgs, va);
+            char stackBuffer[2048];
+            int requiredLength = vsnprintf(stackBuffer, sizeof(stackBuffer), format, formatArgs);
+            va_end(formatArgs);
 
-        NSString *formattedLine = nil;
-        if (requiredLength >= 0 && requiredLength < (int)sizeof(stackBuffer)) {
-            formattedLine = [NSString stringWithUTF8String:stackBuffer];
-        } else if (requiredLength >= (int)sizeof(stackBuffer)) {
-            size_t heapLength = (size_t)requiredLength + 1;
-            char *heapBuffer = malloc(heapLength);
-            if (heapBuffer != NULL) {
-                va_list heapArgs;
-                va_copy(heapArgs, va);
-                vsnprintf(heapBuffer, heapLength, format, heapArgs);
-                va_end(heapArgs);
-                formattedLine = [NSString stringWithUTF8String:heapBuffer];
-                free(heapBuffer);
+            NSString *formattedLine = nil;
+            if (requiredLength >= 0 && requiredLength < (int)sizeof(stackBuffer)) {
+                formattedLine = [NSString stringWithUTF8String:stackBuffer];
+            } else if (requiredLength >= (int)sizeof(stackBuffer)) {
+                size_t heapLength = (size_t)requiredLength + 1;
+                char *heapBuffer = malloc(heapLength);
+                if (heapBuffer != NULL) {
+                    va_list heapArgs;
+                    va_copy(heapArgs, va);
+                    vsnprintf(heapBuffer, heapLength, format, heapArgs);
+                    va_end(heapArgs);
+                    formattedLine = [NSString stringWithUTF8String:heapBuffer];
+                    free(heapBuffer);
+                }
+            }
+
+            va_end(va);
+
+            if (formattedLine.length > 0) {
+                NSString *trimmedLine = [formattedLine stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+                if (trimmedLine.length > 0) {
+                    LoggerPersistMessage(derivedLevel, trimmedLine);
+                }
             }
         }
 
-        va_end(va);
-
-        if (formattedLine.length > 0) {
-            NSString *trimmedLine = [formattedLine stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-            if (trimmedLine.length > 0) {
-                LoggerPersistMessage(derivedLevel, trimmedLine);
-            }
+        if (isDropLog && accumulatedDropCount > 1) {
+            LogMessage(LOG_W, [NSString stringWithFormat:@"(and %d more dropped frame messages suppressed)", accumulatedDropCount - 1]);
+            accumulatedDropCount = 0;
         }
-    }
-
-    if (isDropLog && accumulatedDropCount > 1) {
-        LogMessage(LOG_W, [NSString stringWithFormat:@"(and %d more dropped frame messages suppressed)", accumulatedDropCount - 1]);
-        accumulatedDropCount = 0;
     }
 }
 
 void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsigned short highFreqMotor)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks) {
-        [callbacks rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks) {
+            [callbacks rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
+        }
     }
 }
 
 void ClRumbleTriggers(uint16_t controllerNumber, uint16_t leftTriggerMotor, uint16_t rightTriggerMotor)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks != nil && [callbacks respondsToSelector:@selector(rumbleTriggers:leftTriggerMotor:rightTriggerMotor:)]) {
-        [callbacks rumbleTriggers:controllerNumber leftTriggerMotor:leftTriggerMotor rightTriggerMotor:rightTriggerMotor];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks != nil && [callbacks respondsToSelector:@selector(rumbleTriggers:leftTriggerMotor:rightTriggerMotor:)]) {
+            [callbacks rumbleTriggers:controllerNumber leftTriggerMotor:leftTriggerMotor rightTriggerMotor:rightTriggerMotor];
+        }
     }
 }
 
 void ClSetControllerLED(uint16_t controllerNumber, uint8_t red, uint8_t green, uint8_t blue)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks != nil && [callbacks respondsToSelector:@selector(setControllerLED:red:green:blue:)]) {
-        [callbacks setControllerLED:controllerNumber red:red green:green blue:blue];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks != nil && [callbacks respondsToSelector:@selector(setControllerLED:red:green:blue:)]) {
+            [callbacks setControllerLED:controllerNumber red:red green:green blue:blue];
+        }
     }
 }
 
 void ClSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlags, uint8_t typeLeft, uint8_t typeRight,
                            uint8_t *left, uint8_t *right)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks != nil && [callbacks respondsToSelector:@selector(setAdaptiveTriggers:eventFlags:typeLeft:typeRight:left:right:)]) {
-        [callbacks setAdaptiveTriggers:controllerNumber eventFlags:eventFlags typeLeft:typeLeft typeRight:typeRight left:left right:right];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks != nil && [callbacks respondsToSelector:@selector(setAdaptiveTriggers:eventFlags:typeLeft:typeRight:left:right:)]) {
+            [callbacks setAdaptiveTriggers:controllerNumber eventFlags:eventFlags typeLeft:typeLeft typeRight:typeRight left:left right:right];
+        }
     }
 }
 
 void ClDs5HapticsIrV2(const LI_DS5_HAPTICS_IR_FRAME_V2 *frame) {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (frame != NULL && [callbacks respondsToSelector:@selector(ds5HapticsIrV2:)]) {
-        [callbacks ds5HapticsIrV2:frame];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (frame != NULL && [callbacks respondsToSelector:@selector(ds5HapticsIrV2:)]) {
+            [callbacks ds5HapticsIrV2:frame];
+        }
     }
 }
 
 void ClDs5HapticsPcm(const LI_DS5_HAPTICS_PCM_FRAME *frame)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks != nil && frame != NULL &&
-        [callbacks respondsToSelector:@selector(ds5HapticsPcm:)]) {
-        [callbacks ds5HapticsPcm:frame];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks != nil && frame != NULL &&
+            [callbacks respondsToSelector:@selector(ds5HapticsPcm:)]) {
+            [callbacks ds5HapticsPcm:frame];
+        }
     }
 }
 
 void ClSetMotionEventState(uint16_t controllerNumber, uint8_t motionType, uint16_t reportRateHz)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks != nil && [callbacks respondsToSelector:@selector(setMotionEventState:motionType:reportRateHz:)]) {
-        [callbacks setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks != nil && [callbacks respondsToSelector:@selector(setMotionEventState:motionType:reportRateHz:)]) {
+            [callbacks setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
+        }
     }
 }
 
 void ClConnectionStatusUpdate(int status)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks) {
-        [callbacks connectionStatusUpdate:status];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks) {
+            [callbacks connectionStatusUpdate:status];
+        }
     }
 }
 
 void ClClipboardItemReceived(const LI_CLIPBOARD_ITEM *item)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
 
-    Log(LOG_I, @"Clipboard item received: type=%u length=%u flags=0x%x itemId=%llu mime=%s name=%s",
-        item != NULL ? item->type : 0,
-        item != NULL ? item->length : 0,
-        item != NULL ? item->flags : 0,
-        item != NULL ? item->itemId : 0,
-        item != NULL && item->mimeType != NULL ? item->mimeType : "",
-        item != NULL && item->name != NULL ? item->name : "");
+        Log(LOG_I, @"Clipboard item received: type=%u length=%u flags=0x%x itemId=%llu mime=%s name=%s",
+            item != NULL ? item->type : 0,
+            item != NULL ? item->length : 0,
+            item != NULL ? item->flags : 0,
+            item != NULL ? item->itemId : 0,
+            item != NULL && item->mimeType != NULL ? item->mimeType : "",
+            item != NULL && item->name != NULL ? item->name : "");
 
-    if (callbacks != nil &&
-        [callbacks respondsToSelector:@selector(clipboardItemReceived:)]) {
-        [callbacks clipboardItemReceived:item];
+        if (callbacks != nil &&
+            [callbacks respondsToSelector:@selector(clipboardItemReceived:)]) {
+            [callbacks clipboardItemReceived:item];
+        }
     }
 }
 
 void ClResolutionChanged(uint32_t width, uint32_t height)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    Log(LOG_I, @"[live] Host resolution changed: %ux%u", width, height);
-    if (callbacks != nil &&
-        [callbacks respondsToSelector:@selector(streamResolutionChanged:height:)]) {
-        [callbacks streamResolutionChanged:width height:height];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        Log(LOG_I, @"[live] Host resolution changed: %ux%u", width, height);
+        if (callbacks != nil &&
+            [callbacks respondsToSelector:@selector(streamResolutionChanged:height:)]) {
+            [callbacks streamResolutionChanged:width height:height];
+        }
     }
 }
 
 void ClRemoteTextContext(const LI_REMOTE_TEXT_CONTEXT *context)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks != nil && context != NULL &&
-        [callbacks respondsToSelector:@selector(remoteTextContextUpdated:)]) {
-        [callbacks remoteTextContextUpdated:context];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks != nil && context != NULL &&
+            [callbacks respondsToSelector:@selector(remoteTextContextUpdated:)]) {
+            [callbacks remoteTextContextUpdated:context];
+        }
     }
 }
 
 void ClClipboardDataReceived(const uint8_t *data, uint32_t length)
 {
-    Connection *conn = CurrentConnection();
-    id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
-    if (callbacks != nil &&
-        [callbacks respondsToSelector:@selector(clipboardDataReceived:length:)]) {
-        [callbacks clipboardDataReceived:data length:length];
+    @autoreleasepool {
+        Connection *conn = CurrentConnection();
+        id<ConnectionCallbacks> callbacks = ConnectionGetCallbacksSnapshot(conn);
+        if (callbacks != nil &&
+            [callbacks respondsToSelector:@selector(clipboardDataReceived:length:)]) {
+            [callbacks clipboardDataReceived:data length:length];
+        }
     }
 }
 
